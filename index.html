@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>اختفاء الغربان</title>
+<style>
+body{margin:0;background:#111;color:#fff;font:16px system-ui;text-align:center;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+canvas{max-width:100%;max-height:72vh}
+button{font-size:16px;padding:12px 16px;margin:4px;border:0;border-radius:10px}
+a{color:#8cf}
+</style></head><body>
+<p id="msg">دوس ابدأ، ثبّت الموبايل</p>
+<canvas id="c"></canvas><br>
+<button id="start">ابدأ</button><button id="flip">قلب الكاميرا</button><button id="bg">صوّر الخلفية</button><button id="tog">اختفي / ارجع</button><button id="rec">سجّل</button>
+<p><a id="dl" hidden>حفظ الفيديو</a></p>
+<video id="v" playsinline muted hidden></video>
+<script type="module">
+import {FilesetResolver,HandLandmarker,ImageSegmenter} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+const $=id=>document.getElementById(id), v=$("v"), c=$("c"), x=c.getContext("2d",{willReadFrequently:true});
+const person=document.createElement("canvas"), px=person.getContext("2d",{willReadFrequently:true});
+const M="https://storage.googleapis.com/mediapipe-models/";
+let hand,seg,facing="user",bg=null,hidden=false,alpha=0,hold=0,armed=true,crows=[],mask=null,mw=0,mh=0,rec=null,running=false,last=-1;
+const say=t=>$("msg").textContent=t;
+
+async function camera(){
+  v.srcObject?.getTracks().forEach(t=>t.stop());
+  v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:960},height:{ideal:540}}});
+  await v.play(); bg=null; hidden=false;
+}
+async function init(){
+  const f=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  hand=await HandLandmarker.createFromOptions(f,{baseOptions:{modelAssetPath:M+"hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"},runningMode:"VIDEO",numHands:2,minHandDetectionConfidence:0.4});
+  seg=await ImageSegmenter.createFromOptions(f,{baseOptions:{modelAssetPath:M+"image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"},runningMode:"VIDEO",outputConfidenceMasks:true});
+}
+function joined(h){
+  if(h.length<2)return false;
+  const [a,b]=h, d=(p,q)=>Math.hypot((p.x-q.x)*c.width,(p.y-q.y)*c.height), s=d(a[0],a[9]);
+  return d(a[0],b[0])<s*1.3 && d(a[9],b[9])<s*0.9 && a[9].y>0.4;
+}
+function spawn(){
+  if(!mask)return;
+  const pts=[]; for(let i=0;i<mask.length;i+=7) if(mask[i]>0.5) pts.push([(i%mw)*c.width/mw,Math.floor(i/mw)*c.height/mh]);
+  if(!pts.length)return;
+  const cx=pts.reduce((s,p)=>s+p[0],0)/pts.length, cy=pts.reduce((s,p)=>s+p[1],0)/pts.length, k=c.width/720;
+  for(let n=0;n<220;n++){
+    const [X,Y]=pts[Math.random()*pts.length|0], a=Math.atan2(Y-cy,X-cx)+Math.random()-.5, s=(3+Math.random()*9)*k, life=30+Math.random()*30;
+    crows.push({x:X,y:Y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-5*k,s:(6+Math.random()*18)*k,p:Math.random()*6,life,max:life});
+  }
+}
+function drawCrows(){
+  x.fillStyle="#121010";
+  for(const b of crows){
+    b.x+=b.vx; b.y+=b.vy; b.vy-=.25; b.vx+=Math.random()*2-1; b.p+=.8; b.life--;
+    const s=b.s*Math.max(0,Math.min(1,2*b.life/b.max)), f=Math.sin(b.p)*s*.7;
+    x.beginPath();
+    [[0,-.15*s],[.5*s,-.6*f],[1.3*s,-f],[.4*s,.12*s],[0,.35*s],[-.4*s,.12*s],[-1.3*s,-f],[-.5*s,-.6*f]].forEach(([i,j])=>x.lineTo(b.x+i,b.y+j));
+    x.fill();
+  }
+  crows=crows.filter(b=>b.life>0);
+}
+function toggle(){ if(!bg){say("صوّر الخلفية الأول");return} hidden=!hidden; spawn(); }
+function erase(){
+  person.width=mw; person.height=mh;
+  const im=px.createImageData(mw,mh);
+  for(let i=0;i<mask.length;i++) im.data[i*4+3]=mask[i]>0.2?255:0;
+  px.putImageData(im,0,0);
+  // widen the mask edges, then fill that shape with the empty background
+  const t=document.createElement("canvas"); t.width=c.width; t.height=c.height;
+  const tx=t.getContext("2d"), r=c.width*.02;
+  for(const [dx,dy] of [[0,0],[r,0],[-r,0],[0,r],[0,-r]]) tx.drawImage(person,dx,dy,c.width,c.height);
+  tx.globalCompositeOperation="source-in"; tx.drawImage(bg,0,0);
+  x.globalAlpha=alpha; x.drawImage(t,0,0); x.globalAlpha=1;
+}
+function loop(){
+  requestAnimationFrame(loop);
+  if(v.readyState<2||v.currentTime===last)return;
+  last=v.currentTime;
+  if(c.width!==v.videoWidth||c.height!==v.videoHeight){c.width=v.videoWidth;c.height=v.videoHeight;bg=null;hidden=false}
+  x.drawImage(v,0,0);
+  const ts=performance.now();
+  seg.segmentForVideo(v,ts,r=>{const m=r.confidenceMasks[0];mw=m.width;mh=m.height;mask=m.getAsFloat32Array().slice()});
+  const j=joined(hand.detectForVideo(v,ts).landmarks);
+  hold=j?hold+1:Math.max(hold-1,0); if(!hold)armed=true;
+  if(armed&&hold>=4&&bg){armed=false;toggle()}
+  alpha=hidden?Math.min(1,alpha+.15):Math.max(0,alpha-.1);
+  if(alpha&&bg&&mask)erase();
+  drawCrows();
+}
+$("start").onclick=async()=>{
+  if(running)return; running=true;
+  try{say("بيحمّل...");await camera();await init();loop();say("دوس «صوّر الخلفية» واطلع من الكادر")}
+  catch(e){running=false;say("مشكلة: "+e.message)}
+};
+$("flip").onclick=async()=>{if(!running)return;facing=facing==="user"?"environment":"user";await camera()};
+$("bg").onclick=async()=>{
+  if(!running)return; hidden=false; alpha=0; bg=null;
+  for(let i=5;i>0;i--){say("اطلع من الكادر: "+i);await new Promise(r=>setTimeout(r,1000))}
+  const b=document.createElement("canvas");b.width=v.videoWidth;b.height=v.videoHeight;b.getContext("2d").drawImage(v,0,0);bg=b;
+  say("تمام، ارجع وضم إيديك على صدرك");
+};
+$("tog").onclick=toggle;
+$("rec").onclick=()=>{
+  if(!running)return;
+  if(rec){rec.stop();rec=null;$("rec").textContent="سجّل";return}
+  const type=["video/mp4","video/webm"].find(t=>MediaRecorder.isTypeSupported(t)), parts=[];
+  rec=new MediaRecorder(c.captureStream(30),{mimeType:type});
+  rec.ondataavailable=e=>parts.push(e.data);
+  rec.onstop=()=>{const a=$("dl");a.href=URL.createObjectURL(new Blob(parts,{type}));a.download="vanish."+type.split("/")[1];a.hidden=false};
+  rec.start(); $("rec").textContent="وقّف";
+};
+</script></body></html>
